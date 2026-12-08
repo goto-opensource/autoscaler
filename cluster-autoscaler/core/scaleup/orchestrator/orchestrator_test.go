@@ -660,6 +660,52 @@ func TestScaleUpWithMultipleQuotas(t *testing.T) {
 	}
 }
 
+func TestScaleUpWithUpcomingNodeGroupLookupError(t *testing.T) {
+	const upcomingNodeName = "template-node-for-gpu-pool-upcoming-0"
+	cpuPoolResize := GroupSizeChange{GroupName: "cpu-pool", SizeChange: 1}
+	for _, tc := range []struct {
+		name       string
+		cpuLimit   int64
+		wantResize []GroupSizeChange
+		wantEvent  string
+	}{
+		{
+			name:       "unrelated CPU pool scales with quota headroom",
+			cpuLimit:   4,
+			wantResize: []GroupSizeChange{cpuPoolResize},
+			wantEvent:  "TriggeredScaleUp",
+		},
+		{
+			name:      "upcoming node still counts toward quota",
+			cpuLimit:  3,
+			wantEvent: `exceeded quota: "global", resources: cpu`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &ScaleUpTestConfig{
+				Nodes: []NodeConfig{
+					{Name: "cpu-node", Cpu: 1000, Ready: true, Group: "cpu-pool"},
+					{Name: upcomingNodeName, Cpu: 2000, Gpu: 1, Ready: true},
+				},
+				ExtraPods:               []PodConfig{{Name: "pending-cpu-pod", Cpu: 1000}},
+				ExpansionOptionToChoose: &cpuPoolResize,
+				ResourceQuotas: []resourcequotas.Quota{
+					&resourcequotas.FakeQuota{
+						Name:        "global",
+						AppliesToFn: resourcequotas.MatchEveryNode,
+						LimitsVal:   map[string]int64{"cpu": tc.cpuLimit},
+					},
+				},
+			}
+
+			results := runSimpleScaleUpTest(t, config, upcomingNodeName)
+			assert.NoError(t, results.ScaleUpError)
+			assert.Equal(t, tc.wantResize, results.GroupSizeChanges)
+			assert.Contains(t, strings.Join(results.Events, "\n"), tc.wantEvent)
+		})
+	}
+}
+
 func TestScaleUpTwoGroups(t *testing.T) {
 	options := defaultOptions
 	options.BalanceSimilarNodeGroups = true
@@ -1113,7 +1159,7 @@ func simpleNoScaleUpTest(t *testing.T, config *ScaleUpTestConfig, expectedResult
 		"actual and expected awaiting evaluation pods should be the same")
 }
 
-func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpTestResult {
+func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig, nodeGroupLookupErrors ...string) *ScaleUpTestResult {
 	now := time.Now()
 	groupSizeChangesChannel := make(chan GroupSizeChange, 20)
 	groupNodes := make(map[string][]*apiv1.Node)
@@ -1142,7 +1188,6 @@ func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpT
 	listers := kube_util.NewListerRegistry(nil, nil, podLister, nil, nil, nil, nil, nil, nil)
 
 	// setup node groups
-	var provider *testprovider.TestCloudProvider
 	onScaleUpFunc := func(nodeGroup string, increase int) error {
 		groupSizeChangesChannel <- GroupSizeChange{GroupName: nodeGroup, SizeChange: increase}
 		if testConfig.OnScaleUp != nil {
@@ -1156,6 +1201,7 @@ func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpT
 		}
 		return fmt.Errorf("unexpected node group create: OnCreateGroup not defined")
 	}
+	providerBuilder := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(onScaleUpFunc).WithNodeProcessingError(nodeGroupLookupErrors)
 	if len(testConfig.NodeTemplateConfigs) > 0 {
 		machineTypes := []string{}
 		machineTemplates := map[string]*framework.NodeInfo{}
@@ -1164,10 +1210,9 @@ func runSimpleScaleUpTest(t *testing.T, testConfig *ScaleUpTestConfig) *ScaleUpT
 			machineTemplates[ntc.NodeGroupName] = ntc.NodeInfo
 			machineTemplates[ntc.MachineType] = ntc.NodeInfo
 		}
-		provider = testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(onScaleUpFunc).WithOnNodeGroupCreate(onCreateGroupFunc).WithMachineTypes(machineTypes).WithMachineTemplates(machineTemplates).Build()
-	} else {
-		provider = testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(onScaleUpFunc).Build()
+		providerBuilder.WithOnNodeGroupCreate(onCreateGroupFunc).WithMachineTypes(machineTypes).WithMachineTemplates(machineTemplates)
 	}
+	provider := providerBuilder.Build()
 	options := defaultOptions
 	if testConfig.Options != nil {
 		options = *testConfig.Options
